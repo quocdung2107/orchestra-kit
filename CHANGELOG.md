@@ -24,6 +24,9 @@ All notable changes to this project are documented here. Versions follow [Semant
 - **The plugin's `orc` wins on PATH.** Claude Code appends plugin `bin/` after the user's PATH, so an older `orc`
   installed elsewhere ran instead. The SessionStart hook now adds `export PATH="<plugin>/bin:$PATH"` to
   `$CLAUDE_ENV_FILE` (Bash tool only), in projects with `.orchestra/`.
+- **`orc validate` is linear.** It used to re-parse a registry YAML for every ID reference (≈2,500 parses for a project
+  with 700 evidence entries: tens of minutes on Windows). It now parses each registry once and checks references against
+  that snapshot; same checks, same messages.
 
 ## [0.3.0] — 2026-11-07
 

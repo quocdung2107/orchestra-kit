@@ -868,8 +868,42 @@ def set_fields(root: Path, id_: str, changes: dict) -> dict:
 
 # ---------------------------------------------------------------- validate
 
-def entry_errors(root: Path, kind: str, e: dict, extra_ids=frozenset()) -> list:
-    """Errors of one registry entry (schema + references)."""
+class RegistryIndex:
+    """Read-only snapshot of the registries for one `validate` run: each registry is parsed once.
+
+    `validate` only reads, so a snapshot sees the same data as re-reading every time (and is consistent even
+    if another process writes meanwhile). A kind whose registry failed to load falls back to the live lookup,
+    as before. Not a global cache: write commands mutate the lists that `load_registry` returns."""
+
+    def __init__(self, root: Path, loaded: dict):
+        self.root = root
+        self.by_kind = {}
+        for kind, items in loaded.items():
+            ids = {}
+            for e in items:
+                if isinstance(e, dict) and e.get("id") is not None:
+                    ids.setdefault(e.get("id"), e)  # first wins, like find_entry
+            self.by_kind[kind] = ids
+
+    def get(self, id_):
+        kind = kind_of(id_)
+        if kind in self.by_kind:
+            return self.by_kind[kind].get(id_)
+        try:
+            return find_entry(self.root, id_)[2]
+        except OrcError:
+            return None
+
+    def exists(self, id_) -> bool:
+        if kind_of(id_) == "session" or kind_of(id_) not in self.by_kind:
+            return exists(self.root, id_)
+        return id_ in self.by_kind[kind_of(id_)]
+
+
+def entry_errors(root: Path, kind: str, e: dict, extra_ids=frozenset(), index: "RegistryIndex | None" = None) -> list:
+    """Errors of one registry entry (schema + references). `index`: snapshot from `validate` (optional)."""
+    _exists = index.exists if index else (lambda i: exists(root, i))
+    _get = index.get if index else (lambda i: find_entry(root, i)[2])
     errs = []
     eid = e.get("id")
     label = eid or f"<{kind}>"
@@ -896,7 +930,7 @@ def entry_errors(root: Path, kind: str, e: dict, extra_ids=frozenset()) -> list:
         if want and kind_of(value) != want:
             errs.append(f"{label}: {field} = {value} must be a {want}")
             return
-        if value not in extra_ids and not exists(root, value):
+        if value not in extra_ids and not _exists(value):
             errs.append(f"{label}: {field} references {value}, which does not exist")
 
     if kind == "task":
@@ -910,8 +944,8 @@ def entry_errors(root: Path, kind: str, e: dict, extra_ids=frozenset()) -> list:
             errs.append(f"{label}: invalid recovery_action")
         if e.get("parent"):
             ref(e.get("parent"), "parent", "task")
-            if e.get("parent") not in extra_ids and exists(root, e.get("parent")):
-                if find_entry(root, e["parent"])[2].get("workflow") != "k":
+            if e.get("parent") not in extra_ids and _exists(e.get("parent")):
+                if _get(e["parent"]).get("workflow") != "k":
                     errs.append(f"{label}: parent {e['parent']} is not a K root task")
         if not OWNER_RE.match(str(e.get("owner"))):
             errs.append(f"{label}: invalid owner '{e.get('owner')}'")
@@ -941,7 +975,7 @@ def entry_errors(root: Path, kind: str, e: dict, extra_ids=frozenset()) -> list:
                 errs.append(f"{label}: acceptance '{a}' must look like ART-x#AC-n")
                 continue
             ref(m.group(1), "acceptance", "artifact")
-            if exists(root, m.group(1)) and acceptance_text(root, str(a)) is None:
+            if _exists(m.group(1)) and acceptance_text(root, str(a)) is None:
                 errs.append(f"{label}: {a} is not in {m.group(1)}")
     elif kind == "artifact":
         if e.get("type") not in ART_TYPES:
@@ -995,7 +1029,7 @@ def acceptance_text(root: Path, ref: str):
     return hit.group(0).strip() if hit else None
 
 
-def session_errors(root: Path, path: Path, require_complete: bool) -> list:
+def session_errors(root: Path, path: Path, require_complete: bool, index: "RegistryIndex | None" = None) -> list:
     errs = []
     label = path.stem
     try:
@@ -1011,7 +1045,7 @@ def session_errors(root: Path, path: Path, require_complete: bool) -> list:
         errs.append(f"{label}: frontmatter id ({fm.get('id')}) differs from the file name")
     task = fm.get("task")
     if task not in (None, "", "-"):
-        if not is_id(task) or kind_of(task) != "task" or not exists(root, task):
+        if not is_id(task) or kind_of(task) != "task" or not (index.exists(task) if index else exists(root, task)):
             errs.append(f"{label}: task {task} does not exist")
     result = fm.get("result")
     allowed = HANDOFF_RESULTS if require_complete else (*HANDOFF_RESULTS, "pending")
@@ -1039,12 +1073,19 @@ def validate(root: Path) -> list:
         if not cfg.get(f):
             errs.append(f"config.yaml: missing {f}")
     errs.extend(config_errors(cfg))
+    # Parse each registry once (O(n) instead of re-reading a registry for every reference).
+    loaded, load_errs = {}, {}
     for kind in KINDS:
         try:
-            items = load_registry(root, kind)
+            loaded[kind] = load_registry(root, kind)
         except Exception as exc:
-            errs.append(f"{REGISTRY_FILE[kind]}.yaml: {exc}")
+            load_errs[kind] = f"{REGISTRY_FILE[kind]}.yaml: {exc}"
+    index = RegistryIndex(root, loaded)
+    for kind in KINDS:
+        if kind in load_errs:
+            errs.append(load_errs[kind])
             continue
+        items = loaded[kind]
         seen = set()
         for e in items:
             if not isinstance(e, dict):
@@ -1053,7 +1094,7 @@ def validate(root: Path) -> list:
             if e.get("id") in seen:
                 errs.append(f"{e.get('id')}: duplicate ID")
             seen.add(e.get("id"))
-            errs.extend(entry_errors(root, kind, e))
+            errs.extend(entry_errors(root, kind, e, index=index))
             if kind in ("artifact", "decision") and is_id(e.get("id")):
                 path = content_path(root, e["id"])
                 if not path.exists():
@@ -1067,7 +1108,7 @@ def validate(root: Path) -> list:
                 if p.stem not in seen:
                     errs.append(f"{p.stem}: file exists but is not in the registry")
     for p in (orc(root) / "sessions").glob("S-*.md"):
-        errs.extend(session_errors(root, p, require_complete=False))
+        errs.extend(session_errors(root, p, require_complete=False, index=index))
     errs.extend(journal_errors(root))
     return errs
 
