@@ -149,6 +149,47 @@ class TestValidate(Base):
         self.assertTrue(any("ART-0042" in e and "does not exist" in e for e in errs), errs)
         self.assertEqual(t["id"], "TASK-0001")
 
+    def test_parses_each_registry_once(self):
+        """Regression: validate used to re-parse a registry for every ID reference (700 evidence ⇒ minutes)."""
+        t = oc.new_task(self.root, title="x")["id"]
+        oc.save_registry(self.root, "evidence", [
+            {"id": f"EVD-{i:04d}", "task": t, "kind": "test", "result": "pass", "summary": "ok", "by": "agent", "paths": []}
+            for i in range(1, 501)])
+        calls = {}
+        real = oc.load_registry
+
+        def counting(root, kind):
+            calls[kind] = calls.get(kind, 0) + 1
+            return real(root, kind)
+
+        oc.load_registry = counting
+        try:
+            errs = oc.validate(self.root)
+        finally:
+            oc.load_registry = real
+        self.assertEqual(errs, [])
+        self.assertTrue(all(n <= 1 for n in calls.values()), calls)
+
+    def test_index_reports_same_errors(self):
+        """The snapshot must flag the same broken references as the live lookup."""
+        oc.new_task(self.root, title="root")
+        items = oc.load_registry(self.root, "task")
+        items[0]["blocked_by"] = ["TASK-0042"]
+        items[0]["parent"] = "TASK-0001"
+        oc.save_registry(self.root, "task", items)
+        oc.save_registry(self.root, "evidence", [
+            {"id": "EVD-0001", "task": "TASK-0077", "kind": "test", "result": "pass", "summary": "ok", "by": "agent", "paths": []}])
+        live = []
+        for kind in oc.KINDS:
+            for e in oc.load_registry(self.root, kind):
+                live.extend(oc.entry_errors(self.root, kind, e))
+        errs = oc.validate(self.root)
+        for msg in live:
+            self.assertIn(msg, errs)
+        self.assertTrue(any("TASK-0042" in e for e in errs))
+        self.assertTrue(any("TASK-0077" in e for e in errs))
+        self.assertTrue(any("not a K root task" in e for e in errs))
+
     def test_rejects_bad_acceptance_anchor(self):
         _, art, _ = self.plan_with_tasks()
         with self.assertRaises(oc.OrcError):
